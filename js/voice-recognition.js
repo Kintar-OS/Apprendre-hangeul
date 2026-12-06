@@ -22,6 +22,16 @@
   const WHISPER_MAX_TOKENS = 20;
   const WHISPER_CDN = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3";
 
+  // Enregistrement de reference (discours de JFK, domaine public) pour verifier
+  // qu'un modele tourne correctement sur le GPU de l'appareil.
+  const GPU_TEST_AUDIO = "https://huggingface.co/datasets/Xenova/transformers.js-docs/resolve/main/jfk.wav";
+  const GPU_TEST_EXPECTED = /fellow|americans|country/i;
+  const GPU_CHECK_KEY = "hangul_whisper_gpu_check";
+
+  // En dessous de ce niveau (pic du signal, 1 = saturation), le micro n'a
+  // capte que du silence : inutile de lancer Whisper.
+  const SILENCE_PEAK = 0.01;
+
   let voiceAvailable = false;
   let whisperPipeline = null;
   let whisperModelName = "";
@@ -83,13 +93,16 @@
         list.push({
           model: WHISPER_MOBILE,
           device: "webgpu",
+          // Encodeur en q4f16 (et non fp16) : en fp16, certains GPU mobiles
+          // renvoient une transcription vide (Pixel). C'est la combinaison
+          // qui y fonctionnait deja avec large-v3-turbo.
           dtype: f16
-            ? { encoder_model: "fp16", decoder_model_merged: "fp16" }
+            ? { encoder_model: "q4f16", decoder_model_merged: "fp16" }
             : { encoder_model: "fp32", decoder_model_merged: "fp32" },
         });
       }
       list.push({ model: WHISPER_MOBILE, device: "wasm" });
-      return list;
+      return withoutBrokenGpu(list);
     }
 
     // PC : le gros modele exige WebGPU avec support fp16 (sinon trop lourd/lent)
@@ -105,7 +118,75 @@
       });
     }
     list.push({ model: WHISPER_SMALL, device: "wasm" });
-    return list;
+    return withoutBrokenGpu(list);
+  }
+
+  // ===== VERIFICATION DU GPU =====
+  // Certains GPU (mobiles surtout) executent le modele sans erreur mais
+  // renvoient une transcription vide ou fausse. Au premier chargement sur un
+  // GPU, on transcrit donc un enregistrement de reference ; en cas d'echec on
+  // passe au WASM (plus lent mais fiable) et on s'en souvient.
+
+  function configId(c) {
+    return c.model + "|" + c.device + "|" + JSON.stringify(c.dtype || "");
+  }
+
+  // Verdicts memorises par configuration : "ok" ou "broken"
+  function loadGpuChecks() {
+    try {
+      return JSON.parse(localStorage.getItem(GPU_CHECK_KEY)) || {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function saveGpuCheck(c, verdict) {
+    try {
+      const checks = loadGpuChecks();
+      checks[configId(c)] = verdict;
+      localStorage.setItem(GPU_CHECK_KEY, JSON.stringify(checks));
+    } catch (e) { /* stockage indisponible : on refera le test */ }
+  }
+
+  function withoutBrokenGpu(list) {
+    const checks = loadGpuChecks();
+    return list.filter((c) => c.device !== "webgpu" || checks[configId(c)] !== "broken");
+  }
+
+  async function gpuTranscribesCorrectly(pipe, c) {
+    if (loadGpuChecks()[configId(c)] === "ok") return true;
+    els.speechStatus.textContent = "Verification du modele vocal sur cet appareil...";
+
+    let audio;
+    try {
+      const res = await fetch(GPU_TEST_AUDIO);
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      audio = await blobToFloat32(await res.blob());
+    } catch (e) {
+      // Test impossible (reseau...) : on garde le GPU, sans memoriser de verdict
+      console.warn("[whisper] test GPU impossible, GPU conserve :", e);
+      return true;
+    }
+
+    let text = "";
+    try {
+      const out = await pipe(audio, { language: "english", task: "transcribe", max_new_tokens: 32 });
+      text = (out && out.text) || "";
+    } catch (e) {
+      console.warn("[whisper] test GPU en erreur :", e);
+    }
+    const ok = GPU_TEST_EXPECTED.test(text);
+    console.info("[whisper] test GPU " + (ok ? "reussi" : "rate") + " (" + configId(c) + ") :", JSON.stringify(text));
+    saveGpuCheck(c, ok ? "ok" : "broken");
+    if (!ok && pipe.dispose) {
+      try { await pipe.dispose(); } catch (e) { /* ignore */ }
+    }
+    return ok;
+  }
+
+  // Nom court affiche a l'utilisateur, ex : "base, GPU"
+  function shortLabel(c) {
+    return c.model.split("/").pop().replace("whisper-", "") + (c.device === "webgpu" ? ", GPU" : ", processeur");
   }
 
   // Charge le modele Whisper a la demande (une seule fois).
@@ -130,16 +211,22 @@
       const tf = await import(WHISPER_CDN);
       const candidates = await whisperCandidates();
       // Essaie chaque configuration, de la preferee a la plus sure
+      let label = "";
       for (let i = 0; i < candidates.length; i++) {
         const c = candidates[i];
         for (const k in files) delete files[k];
         try {
           whisperModelName = c.model + " (" + c.device + ")";
-          whisperPipeline = await tf.pipeline("automatic-speech-recognition", c.model, {
+          const pipe = await tf.pipeline("automatic-speech-recognition", c.model, {
             device: c.device,
             dtype: c.dtype,
             progress_callback: progress,
           });
+          if (c.device === "webgpu" && !(await gpuTranscribesCorrectly(pipe, c))) {
+            throw new Error("transcription de test incorrecte sur le GPU");
+          }
+          whisperPipeline = pipe;
+          label = shortLabel(c);
           break;
         } catch (loadErr) {
           if (i === candidates.length - 1) throw loadErr;
@@ -147,7 +234,7 @@
         }
       }
       console.info("[whisper] modele charge :", whisperModelName);
-      els.speechStatus.textContent = "Modele pret. Appuyez sur le micro et prononcez le caractere.";
+      els.speechStatus.textContent = "Modele pret (" + label + "). Appuyez sur le micro et prononcez le caractere.";
     } catch (err) {
       whisperPipeline = null;
       els.speechStatus.textContent = "Echec du chargement du modele vocal. Verifiez votre connexion.";
@@ -205,6 +292,12 @@
     try {
       const blob = new Blob(recordedChunks, { type: recordedChunks[0].type || "audio/webm" });
       const audio = await blobToFloat32(blob);
+      const peak = peakLevel(audio);
+      if (peak < SILENCE_PEAK) {
+        console.debug("[whisper] silence, pic =", peak);
+        els.speechStatus.textContent = "Aucun son capte. Rapprochez-vous du micro et parlez une fois l'enregistrement lance.";
+        return;
+      }
       const out = await whisperPipeline(audio, {
         language: "korean",
         task: "transcribe",
@@ -212,16 +305,33 @@
       });
       // Retire les octets UTF-8 orphelins (syllabe tronquee par le decodeur)
       const text = (out && out.text ? out.text : "").replace(/�/g, "").trim();
-      console.debug("[whisper]", whisperModelName, JSON.stringify(out && out.text));
-      const q = App.Game.currentQuestion();
-      const isCorrect = App.AnswerCheck.checkSpeech(text, q.char, q.pronFR);
+      console.debug("[whisper]", whisperModelName, "pic =", peak.toFixed(3), JSON.stringify(out && out.text));
       els.speechResult.textContent = "Entendu : " + (text || "(rien)");
       els.speechResult.classList.remove("hidden");
+      if (!text) {
+        // Rien de comprehensible : ce n'est pas une mauvaise reponse, on laisse reessayer
+        els.speechStatus.textContent = "Je n'ai rien compris. Reappuyez et prononcez distinctement.";
+        return;
+      }
+      const q = App.Game.currentQuestion();
+      const isCorrect = App.AnswerCheck.checkSpeech(text, q.char, q.pronFR);
       els.speechStatus.textContent = "Appuyez sur le micro et prononcez le caractere.";
       App.Game.handleAnswer(isCorrect, q);
     } catch (err) {
-      els.speechStatus.textContent = "Erreur d'analyse audio. Reessayez.";
+      console.warn("[whisper] erreur d'analyse :", err);
+      const detail = String((err && err.message) || err).slice(0, 80);
+      els.speechStatus.textContent = "Erreur d'analyse audio (" + detail + "). Reessayez.";
     }
+  }
+
+  // Niveau maximal du signal (0 = silence, 1 = saturation)
+  function peakLevel(audio) {
+    let peak = 0;
+    for (let i = 0; i < audio.length; i++) {
+      const v = Math.abs(audio[i]);
+      if (v > peak) peak = v;
+    }
+    return peak;
   }
 
   // Decode un Blob audio en Float32Array mono 16 kHz (format attendu par Whisper).
