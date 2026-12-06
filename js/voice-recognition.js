@@ -12,11 +12,10 @@
   const { els } = App;
   const state = App.state;
 
-  // PC : large-v3-turbo (bien plus precis en coreen) si WebGPU, sinon small en WASM.
-  // Mobile : base, bien plus leger, pour une analyse rapide.
+  // Modele le plus precis possible, sur PC comme sur mobile (precision avant
+  // vitesse) : large-v3-turbo sur le GPU, sinon small sur le processeur.
   const WHISPER_LARGE = "onnx-community/whisper-large-v3-turbo";
   const WHISPER_SMALL = "Xenova/whisper-small";
-  const WHISPER_MOBILE = "Xenova/whisper-base";
   // Une reponse fait au plus quelques syllabes (ex : 쌍기역). Limiter les jetons
   // coupe court aux phrases inventees par Whisper sur un son bref ou un silence.
   const WHISPER_MAX_TOKENS = 20;
@@ -66,18 +65,8 @@
 
   // ===== CHOIX ET CHARGEMENT DU MODELE =====
 
-  // Telephone ou tablette ? userAgentData (Chrome/Edge sur Android), sinon le
-  // user-agent. Les iPad recents se declarent "Macintosh" : on les repere a
-  // leur ecran tactile.
-  function isMobileDevice() {
-    if (navigator.userAgentData && navigator.userAgentData.mobile) return true;
-    const ua = navigator.userAgent || "";
-    if (/Android|iPhone|iPad|iPod|Mobile/i.test(ua)) return true;
-    return /Macintosh/.test(ua) && navigator.maxTouchPoints > 1;
-  }
-
-  // Configurations Whisper a essayer selon l'appareil, de la preferee a la
-  // plus sure (la derniere, en WASM, fonctionne partout).
+  // Configurations Whisper a essayer, de la plus precise a la plus sure (la
+  // derniere, en WASM, fonctionne partout). Meme choix sur PC et mobile.
   async function whisperCandidates() {
     let adapter = null;
     try {
@@ -85,38 +74,21 @@
     } catch (e) { /* WebGPU indisponible */ }
     const f16 = !!adapter && adapter.features.has("shader-f16");
 
-    if (isMobileDevice()) {
-      // Mobile : modele base (~8x plus leger que large-v3-turbo). Sur le GPU
-      // si possible : le WASM tourne sur un seul coeur sur GitHub Pages.
-      const list = [];
-      if (adapter) {
-        list.push({
-          model: WHISPER_MOBILE,
-          device: "webgpu",
-          // Encodeur en q4f16 (et non fp16) : en fp16, certains GPU mobiles
-          // renvoient une transcription vide (Pixel). C'est la combinaison
-          // qui y fonctionnait deja avec large-v3-turbo.
-          dtype: f16
-            ? { encoder_model: "q4f16", decoder_model_merged: "fp16" }
-            : { encoder_model: "fp32", decoder_model_merged: "fp32" },
-        });
-      }
-      list.push({ model: WHISPER_MOBILE, device: "wasm" });
-      return withoutBrokenGpu(list);
-    }
-
-    // PC : le gros modele exige WebGPU avec support fp16 (sinon trop lourd/lent)
+    // Le gros modele exige WebGPU avec support fp16 (sinon trop lourd/lent)
     const list = [];
     if (f16) {
       list.push({
         model: WHISPER_LARGE,
         device: "webgpu",
-        // Encodeur en q4f16 (370 Mo) : en fp16 il pese 1,27 Go et fait
-        // planter l'onglet (Out of Memory) au chargement sur les PC modestes.
+        // Encodeur en q4f16 (370 Mo) : en fp16 il pese 1,27 Go, fait planter
+        // l'onglet (Out of Memory) sur les PC modestes et renvoie une
+        // transcription vide sur certains GPU mobiles (Pixel).
         // Decodeur en fp16 : en q4 il tronque les syllabes coreennes (→ "�").
         dtype: { encoder_model: "q4f16", decoder_model_merged: "fp16" },
       });
     }
+    // Sans WebGPU fp16 : large-v3-turbo serait trop lourd sur le processeur
+    // (plus de 1 Go), small est le plus precis qui reste utilisable.
     list.push({ model: WHISPER_SMALL, device: "wasm" });
     return withoutBrokenGpu(list);
   }
